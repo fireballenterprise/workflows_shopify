@@ -26,15 +26,18 @@ jobs:
     permissions:
       contents: write  # repo default GITHUB_TOKEN permission is read-only; this job needs to push to dawn_vanilla
     steps:
+      # The default branch, not dawn_vanilla: a repo whose dawn_vanilla was deleted (a merged-branch cleanup, v5.1.1)
+      # still syncs; the merge step checks dawn_vanilla out itself, or starts it from the upstream tag.
       - uses: actions/checkout@v7
         with:
-          ref: dawn_vanilla
           fetch-depth: 0    # Full history so dawn_vanilla/upstream share a discoverable common ancestor
 
       - name: Resolve version
         id: resolve
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
         run: |
-          if [ "${{ inputs.version }}" = "latest" ]; then
+          if [ "$VERSION_INPUT" = "latest" ] || [ -z "$VERSION_INPUT" ]; then
             version=$(
               git ls-remote --tags --refs https://github.com/Shopify/dawn.git \
                 | awk -F/ '{print $NF}' \
@@ -44,20 +47,49 @@ jobs:
             )
             echo "Resolved \"latest\" to upstream tag: $version"
           else
-            version="${{ inputs.version }}"
+            version="$VERSION_INPUT"
+          fi
+          if ! [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Not an upstream Dawn version tag: '$version' (expected vX.Y.Z)"
+            exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Merge upstream Shopify/dawn ${{ steps.resolve.outputs.version }} into dawn_vanilla
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
         run: |
+          set -euo pipefail
           git config user.name "Levon Becker"
           git config user.email "LevonBecker@users.noreply.github.com"
           git remote add upstream https://github.com/Shopify/dawn.git
           # Fetch only the requested tag — fetching --tags pulls every upstream Dawn version
           # tag, which can collide with our own same-named release tags (e.g. 1.0.0 exists
           # both as a Fireball release tag and an old upstream Dawn version).
-          git fetch upstream "refs/tags/${{ steps.resolve.outputs.version }}:refs/tags/${{ steps.resolve.outputs.version }}"
-          # -X theirs: upstream is the source of truth on dawn_vanilla; on conflict its side wins
-          git merge "${{ steps.resolve.outputs.version }}" --no-ff -X theirs -m "chore: sync dawn_vanilla with upstream Shopify/dawn ${{ steps.resolve.outputs.version }}"
+          git fetch upstream "refs/tags/${VERSION}:refs/tags/${VERSION}"
+          message="chore: sync dawn_vanilla with upstream Shopify/dawn ${VERSION}"
+          if git ls-remote --exit-code --heads origin dawn_vanilla >/dev/null; then
+            git fetch origin dawn_vanilla
+            git checkout -B dawn_vanilla FETCH_HEAD
+          else
+            # dawn_vanilla is gone (deleted as a "merged" branch): start it again from the upstream tag itself.
+            echo "::warning::dawn_vanilla was missing on origin; starting it from upstream ${VERSION}"
+            git checkout -b dawn_vanilla "refs/tags/${VERSION}"
+          fi
+          if git merge-base --is-ancestor "refs/tags/${VERSION}" HEAD; then
+            echo "dawn_vanilla already has upstream ${VERSION}"
+          elif git diff --quiet HEAD "refs/tags/${VERSION}"; then
+            echo "dawn_vanilla's files already match upstream ${VERSION}; recording the merge"
+            git merge --no-ff -s ours -m "${message}" "refs/tags/${VERSION}"
+          else
+            # dawn_vanilla is upstream Dawn verbatim, so the tag's files win every conflict. -X theirs alone can't
+            # settle rename/delete or modify/delete conflicts (Dawn 16.2.0 renamed locales/hr-HR.json and friends),
+            # so after the merge the index and the files are reset to the tag's tree and the merge is committed.
+            git merge --no-ff --no-commit --allow-unrelated-histories -X theirs "refs/tags/${VERSION}" || true
+            git read-tree --reset -u "refs/tags/${VERSION}"
+            git clean -fdq
+            git diff --quiet "refs/tags/${VERSION}" -- || { echo "::error::dawn_vanilla does not match upstream ${VERSION}"; exit 1; }
+            git commit --no-edit --no-verify -m "${message}"
+          fi
           git push origin dawn_vanilla
-          git push origin "refs/tags/${{ steps.resolve.outputs.version }}"
+          git push origin "refs/tags/${VERSION}"
