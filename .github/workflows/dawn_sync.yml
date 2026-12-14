@@ -72,9 +72,13 @@ jobs:
             git fetch origin dawn_vanilla
             git checkout -B dawn_vanilla FETCH_HEAD
           else
-            # dawn_vanilla is gone (deleted as a "merged" branch): start it again from the upstream tag itself.
-            echo "::warning::dawn_vanilla was missing on origin; starting it from upstream ${VERSION}"
-            git checkout -b dawn_vanilla "refs/tags/${VERSION}"
+            # dawn_vanilla is gone (deleted as a "merged" branch): start it again from the newest upstream Dawn tag this
+            # repo already has (an earlier sync pushed it), then merge as usual. Starting from a tag new to the repo would
+            # push upstream's .github/workflows files, which GITHUB_TOKEN may not do (no `workflows` permission).
+            start=$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -vx "${VERSION}" | sort -V | tail -1 || true)
+            start=${start:-${VERSION}}
+            echo "::warning::dawn_vanilla was missing on origin; starting it from upstream ${start}"
+            git checkout -b dawn_vanilla "refs/tags/${start}"
           fi
           if git merge-base --is-ancestor "refs/tags/${VERSION}" HEAD; then
             echo "dawn_vanilla already has upstream ${VERSION}"
@@ -91,5 +95,8 @@ jobs:
             git diff --quiet "refs/tags/${VERSION}" -- || { echo "::error::dawn_vanilla does not match upstream ${VERSION}"; exit 1; }
             git commit --no-edit --no-verify -m "${message}"
           fi
-          git push origin dawn_vanilla
+          if ! git push origin dawn_vanilla; then
+            echo "::error::Pushing dawn_vanilla was refused. If upstream ${VERSION} changes .github/workflows, GITHUB_TOKEN can't push it: run 'invoke shopify.dawn.sync --site=<site> --version=${VERSION}' in fireball_orchestrator instead."
+            exit 1
+          fi
           git push origin "refs/tags/${VERSION}"
